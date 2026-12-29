@@ -1,0 +1,356 @@
+//! 启动错误与 Rust 异常保存在本机，不自动上传账号或应用数据。
+
+use std::path::{Path, PathBuf};
+
+pub fn write_report(directory: &Path, title: &str, details: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(directory)?;
+    let path = directory.join("last-error.log");
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    std::fs::write(&path, format!(
+        "灵屿 AuraIsle {}\n系统：{} / {}\n时间（Unix 秒）：{timestamp}\n{title}\n{details}\n",
+        env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH,
+    ))?;
+    Ok(path)
+}
+
+fn message(directory: &Path, title: &str, details: &str) -> String {
+    match write_report(directory, title, details) {
+        Ok(path) => format!("{title}\n\n请将以下日志发给开发者，帮助定位问题：\n{}", path.display()),
+        Err(error) => format!("{title}\n\n{details}\n\n日志无法保存：{error}\n请截图反馈。"),
+    }
+}
+
+pub fn report(title: &str, details: &str) {
+    let text = message(&auralsle::model::config_dir().join("diagnostics"), title, details);
+    #[cfg(windows)]
+    {
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
+        unsafe { MessageBoxW(None, PCWSTR(wide.as_ptr()), w!("灵屿 AuraIsle"), MB_OK | MB_ICONERROR); }
+    }
+    #[cfg(not(windows))]
+    eprintln!("{text}");
+}
+
+/// 仅记录最近一次启动停留的阶段，不记录账号或用户内容。
+pub fn startup(stage:&str) {
+    let directory=auralsle::model::config_dir().join("diagnostics");
+    if std::fs::create_dir_all(&directory).is_ok() {
+        let _=std::fs::write(directory.join("last-startup.log"),format!(
+            "灵屿 AuraIsle {}\n进程：{}\n启动阶段：{stage}\n",env!("CARGO_PKG_VERSION"),std::process::id()));
+    }
+}
+
+/// 记录实际使用的图形设备，避免把电脑里的显卡列表误当作当前渲染设备。
+pub fn graphics(cc:&eframe::CreationContext<'_>) {
+    use eframe::glow::HasContext;
+    let details=if let Some(gl)=&cc.gl {unsafe{format!("厂商：{}\n渲染器：{}\nOpenGL：{}\n",
+        gl.get_parameter_string(eframe::glow::VENDOR),gl.get_parameter_string(eframe::glow::RENDERER),gl.get_parameter_string(eframe::glow::VERSION))}}
+    else if let Some(state)=&cc.wgpu_render_state {
+        let info=state.adapter.get_info();format!("渲染器：{}\n图形后端：{:?}\n设备类型：{:?}\n",info.name,info.backend,info.device_type)
+    }else{return;};
+    let directory=auralsle::model::config_dir().join("diagnostics");
+    if std::fs::create_dir_all(&directory).is_ok(){let _=std::fs::write(directory.join("last-graphics.log"),&details);}
+    let _ = GRAPHICS.set(details);
+}
+
+static GRAPHICS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+pub fn diagnostics_dir() -> PathBuf { auralsle::model::config_dir().join("diagnostics") }
+
+/// 自动重启的频率限制：本次至少运行 30 秒（避免启动即崩的死循环），且一小时内最多 3 次。
+fn restart_allowed(history: &str, now: u64, uptime: std::time::Duration) -> bool {
+    if uptime < std::time::Duration::from_secs(30) { return false; }
+    let recent = history.lines().filter_map(|line| line.split_whitespace().next()?.parse::<u64>().ok())
+        .filter(|at| now.saturating_sub(*at) < 3600).count();
+    recent < 3
+}
+
+/// 启动一个新的岛仔（可附带命令行参数）：它会先等当前进程退出，再走正常的单实例启动流程。
+pub fn spawn_replacement_with_args(args: &[&str]) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let mut command = std::process::Command::new(exe);
+    command.arg("--restart-after").arg(std::process::id().to_string()).args(args).env_remove("AURALSLE_TEST_CRASH");
+    if let Some(dir) = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)) { command.current_dir(dir); }
+    command.spawn().is_ok()
+}
+
+/// 启动一个新的岛仔：它会先等当前进程退出，再走正常的单实例启动流程。
+pub fn spawn_replacement() -> bool {
+    spawn_replacement_with_args(&[])
+}
+
+/// 异常退出后自动重新拉起（受频率限制）；返回是否已安排重启。
+pub fn relaunch_after_failure(reason: &str) -> bool {
+    let uptime = STARTED.get().map(|at| at.elapsed()).unwrap_or_default();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let path = diagnostics_dir().join("auto-restart.log");
+    let history = std::fs::read_to_string(&path).unwrap_or_default();
+    if !restart_allowed(&history, now, uptime) { return false; }
+    // 只保留最近 20 条，避免常驻程序无限累积。
+    let mut lines: Vec<&str> = history.lines().collect();
+    if lines.len() > 19 { lines.drain(..lines.len() - 19); }
+    let reason: String = reason.chars().filter(|c| !c.is_control()).take(160).collect();
+    let entry = format!("{now} 运行 {} 秒后{reason}，已自动重启", uptime.as_secs());
+    lines.push(&entry);
+    let _ = std::fs::create_dir_all(diagnostics_dir());
+    let _ = std::fs::write(&path, lines.join("\n") + "\n");
+    spawn_replacement()
+}
+
+/// 兼容渲染为换显卡或换后端主动重启：记进自动重启记录，诊断里能看到原因。
+pub fn note_renderer_restart(reason: &str) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let uptime = STARTED.get().map(|at| at.elapsed().as_secs()).unwrap_or(0);
+    let reason: String = reason.chars().filter(|c| !c.is_control()).take(160).collect();
+    auralsle::resources::append_log(&diagnostics_dir(), "auto-restart", &format!("{now} 运行 {uptime} 秒后{reason}，已自动重启"));
+}
+
+/// 换屏后为换用显卡而重启，10 分钟内最多一次：新显卡用不了时不会反复重启。
+pub fn display_adapter_restart_allowed() -> bool {
+    let path = diagnostics_dir().join("display-adapter-restart.txt");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let last = std::fs::read_to_string(&path).ok().and_then(|text| text.trim().parse::<u64>().ok());
+    if last.is_some_and(|last| now.saturating_sub(last) < 600) { return false; }
+    let _ = std::fs::create_dir_all(diagnostics_dir());
+    std::fs::write(path, now.to_string()).is_ok()
+}
+
+/// 自动重启的新进程：等上一个岛仔退出（最多 15 秒）再继续，避免单实例检查把自己挡住。
+pub fn wait_for_previous_instance() {
+    let mut args = std::env::args();
+    while let Some(arg) = args.next() {
+        if arg != "--restart-after" { continue; }
+        let Some(pid) = args.next().and_then(|v| v.parse::<u32>().ok()) else { return };
+        #[cfg(windows)]
+        unsafe {
+            use windows::Win32::{Foundation::CloseHandle, System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE}};
+            if let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                WaitForSingleObject(process, 15_000);
+                let _ = CloseHandle(process);
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = pid;
+        return;
+    }
+}
+
+/// 进程级崩溃（例如显卡驱动里访问了无效内存）：Rust 的 panic 记录覆盖不到，这里记下崩在哪个模块；
+/// 崩在显卡的 OpenGL 驱动里时，下次启动改用兼容渲染；随后按频率限制自动重启。
+#[cfg(windows)]
+mod native_crash {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::Win32::{Foundation::HMODULE, System::{Diagnostics::Debug::{SetUnhandledExceptionFilter, EXCEPTION_POINTERS},
+        LibraryLoader::{GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT}}};
+    const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+    static HANDLING: AtomicBool = AtomicBool::new(false);
+
+    /// 异常地址所在的模块文件名与模块内偏移。
+    unsafe fn module_at(address: usize) -> (String, usize) {
+        let mut module = HMODULE::default();
+        let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+        if GetModuleHandleExW(flags, windows::core::PCWSTR(address as *const u16), &mut module).is_err() { return ("未知模块".into(), address); }
+        let mut name = [0u16; 520];
+        let length = GetModuleFileNameW(module, &mut name) as usize;
+        let path = String::from_utf16_lossy(&name[..length.min(name.len())]);
+        let file = path.rsplit('\\').next().unwrap_or(&path).to_string();
+        (file, address.wrapping_sub(module.0 as usize))
+    }
+
+    unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
+        if HANDLING.swap(true, Ordering::SeqCst) || info.is_null() || (*info).ExceptionRecord.is_null() { return EXCEPTION_CONTINUE_SEARCH; }
+        let record = &*(*info).ExceptionRecord;
+        let code = record.ExceptionCode.0 as u32;
+        let (module, offset) = module_at(record.ExceptionAddress as usize);
+        let uptime = super::STARTED.get().map(|at| at.elapsed().as_secs()).unwrap_or(0);
+        let gl_driver = auralsle::renderer::is_gl_driver(&module);
+        let renderer = if auralsle::renderer::compat_active() { "兼容渲染（Direct3D 12）" } else { "OpenGL" };
+        let mut details = format!("异常代码：{code:#010x}\n崩溃模块：{module}\n模块内偏移：{offset:#x}\n已运行：{uptime} 秒\n渲染方式：{renderer}\n");
+        if gl_driver && !auralsle::renderer::compat_active() {
+            auralsle::renderer::request_fallback(&module);
+            details.push_str("判断：崩在显卡的 OpenGL 驱动里，下次启动自动改用兼容渲染（Direct3D 12）。\n");
+        }
+        let restarted = super::relaunch_after_failure(&format!("进程崩溃（{module}）"));
+        details.push_str(if restarted { "已自动重新启动灵屿 AuraIsle。\n" } else { "未自动重启（运行不足 30 秒或一小时内已重启 3 次）。\n" });
+        let _ = super::write_report(&super::diagnostics_dir(), "灵屿 AuraIsle 意外退出（进程崩溃）", &details);
+        // 交给系统继续处理，Windows 事件日志里仍会留下崩溃记录。
+        EXCEPTION_CONTINUE_SEARCH
+    }
+
+    pub fn install() { unsafe { SetUnhandledExceptionFilter(Some(filter)); } }
+
+    /// 验收用：`AURALSLE_TEST_CRASH=native` 时，运行指定秒数后在岛仔自身触发一次访问违规。
+    pub fn test_crash_hook() {
+        let Ok(value) = std::env::var("AURALSLE_TEST_CRASH") else { return };
+        let Some(seconds) = value.strip_prefix("native:").and_then(|s| s.parse::<u64>().ok()) else { return };
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(seconds));
+            unsafe { std::ptr::write_volatile(std::ptr::null_mut::<u32>(), 1); }
+        });
+    }
+}
+
+const WGPU_RESOURCE_CREATION_FAILED: &str = "Creation of a resource failed for a reason other than running out of memory.";
+
+fn present_cause<'a>(location: &str, message: &'a str) -> Option<&'a str> {
+    let file = location.rsplit(['/', '\\']).next()?;
+    if !file.starts_with("wgpu_core.rs:") || !message.starts_with("Error in Surface::present:") {
+        return None;
+    }
+    Some(message.split_once("Caused by:\n").and_then(|(_, causes)| causes.lines().next()).unwrap_or("").trim())
+}
+
+fn wgpu_out_of_memory(location: &str, message: &str) -> bool {
+    if let Some(cause) = present_cause(location, message) {
+        return cause == "Not enough memory left.";
+    }
+    location.contains("wgpu") && message.lines().any(|line| {
+        line.trim() != WGPU_RESOURCE_CREATION_FAILED
+            && (line.contains("OutOfMemory") || line.contains("out of memory") || line.contains("Not enough memory"))
+    })
+}
+
+fn panic_details(location: &str, message: &str, graphics: &str, backtrace: impl std::fmt::Display) -> String {
+    let mut details = format!("代码位置：{location}\n");
+    if let Some(cause) = present_cause(location, message) {
+        // 仅写固定类别，原始错误可能含有应用内容或纹理标签。
+        let reason = match cause {
+            "Parent device is lost" => "图形设备丢失",
+            "Not enough memory left." => "图形内存不足",
+            "Surface is invalid" => "呈现表面无效",
+            "Surface is not configured for presentation" => "呈现表面尚未配置",
+            "Surface image is already acquired" => "呈现图像已获取",
+            "Texture has been destroyed" => "呈现纹理已销毁",
+            WGPU_RESOURCE_CREATION_FAILED => "图形资源创建失败",
+            cause if cause.starts_with("Device with '") && cause.ends_with("' label is invalid.") => "图形设备已失效",
+            _ => "未识别的呈现错误",
+        };
+        details.push_str(&format!("图形操作：Surface::present\n错误类别：{reason}\n{graphics}"));
+    }
+    format!("{details}调用栈：\n{backtrace}")
+}
+
+pub fn install() {
+    let _ = STARTED.set(std::time::Instant::now());
+    auralsle::frame_watch::install();
+    #[cfg(windows)]
+    { native_crash::install(); native_crash::test_crash_hook(); }
+    std::panic::set_hook(Box::new(|info| {
+        // 不写入 panic 的数据载荷，避免把邮件、凭据或登录信息带进日志。
+        let thread = std::thread::current().name().unwrap_or("unnamed").to_owned();
+        let location = info.location().map(|p| format!("{}:{}:{}", p.file(), p.line(), p.column()))
+            .unwrap_or_else(|| "未知".into());
+        let message = info.payload().downcast_ref::<String>().map(String::as_str)
+            .or_else(|| info.payload().downcast_ref::<&str>().copied()).unwrap_or_default();
+        let graphics = GRAPHICS.get().map(String::as_str).unwrap_or_default();
+        let mut details = format!(
+            "线程：{thread}\n{}",
+            panic_details(&location, message, graphics, std::backtrace::Backtrace::force_capture()),
+        );
+        if wgpu_out_of_memory(&location, message) {
+            details.push_str("\n判断：图形内存耗尽。\n");
+        }
+        let _ = write_report(&diagnostics_dir(), "灵屿 AuraIsle 发生异常。", &details);
+        // release 使用 panic = "abort"，任何线程 panic 都会终止整个进程；非主动退出时统一尝试自动重启。
+        if !auralsle::resources::is_root_exit_allowed() && relaunch_after_failure(&format!("程序异常（{thread}）")) {
+            let _ = write_report(&diagnostics_dir(), "灵屿 AuraIsle 发生异常，已自动重新启动。", &details);
+            return;
+        }
+        if thread == "main" {
+            report("灵屿 AuraIsle 发生异常，请重新启动。", &details);
+        }
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn directory(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("auralsle-diagnostics-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn only_actual_wgpu_memory_exhaustion_triggers_backend_fallback() {
+        let source = "wgpu_core.rs:3494:38";
+        let error = |cause: &str| format!("Error in Surface::present: Validation Error\n\nCaused by:\n  {cause}\n");
+        assert!(!wgpu_out_of_memory(source, &error("Creation of a resource failed for a reason other than running out of memory.")));
+        assert!(wgpu_out_of_memory(source, &error("Not enough memory left.")));
+        assert!(!wgpu_out_of_memory(source, &error("Parent device is lost")));
+        assert!(!wgpu_out_of_memory(source, &error("Device with 'out of memory' label is invalid.")));
+        assert!(wgpu_out_of_memory(source, "Error in Device::poll: OutOfMemory"));
+        assert!(!wgpu_out_of_memory("src/main.rs:1:1", "OutOfMemory"));
+    }
+
+    #[test]
+    fn present_failure_records_only_the_error_category_and_actual_graphics_device() {
+        let location = r"cargo\registry\src\wgpu-24.0.5\src\backend\wgpu_core.rs:3494:38";
+        let graphics = "渲染器：Test GPU\n图形后端：Vulkan\n";
+        for (cause, expected) in [
+            ("Parent device is lost", "图形设备丢失"),
+            ("Not enough memory left.", "图形内存不足"),
+            ("Surface is not configured for presentation", "呈现表面尚未配置"),
+            ("Device with 'unknown sensitive value' label is invalid.", "图形设备已失效"),
+            ("Surface is invalid", "呈现表面无效"),
+            ("Surface image is already acquired", "呈现图像已获取"),
+            ("Creation of a resource failed for a reason other than running out of memory.", "图形资源创建失败"),
+            ("Texture has been destroyed", "呈现纹理已销毁"),
+            ("unknown sensitive value", "未识别的呈现错误"),
+        ] {
+            let message = format!("Error in Surface::present: Validation Error\n\nCaused by:\n  {cause}\n");
+            let details = panic_details(location, &message, graphics, "stack");
+            assert!(details.contains(expected) && details.contains(graphics), "{details}");
+            assert!(!details.contains("unknown sensitive value"));
+        }
+        for (source, message) in [
+            (location, "Error in Device::poll: unknown sensitive value"),
+            ("src/main.rs:1:1", "Error in Surface::present: unknown sensitive value"),
+        ] {
+            assert_eq!(panic_details(source, message, graphics, "stack"),
+                format!("代码位置：{source}\n调用栈：\nstack"));
+        }
+    }
+
+    #[test]
+    fn failure_creates_a_report_and_exposes_its_location() {
+        let directory = directory("report");
+        let text = message(&directory, "启动失败", "OpenGL 初始化失败");
+        let path = directory.join("last-error.log");
+        assert!(text.contains(&path.display().to_string()));
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains(env!("CARGO_PKG_VERSION")));
+        assert!(content.contains("OpenGL 初始化失败"));
+        // 重复失败只保留最后一份，避免常驻程序无限累积日志。
+        write_report(&directory, "第二次失败", "新的错误").unwrap();
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("OpenGL"));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
+
+    #[test]
+    fn auto_restart_is_rate_limited() {
+        use std::time::Duration;
+        let now = 10_000;
+        assert!(restart_allowed("", now, Duration::from_secs(60)));
+        assert!(!restart_allowed("", now, Duration::from_secs(10)), "启动不到 30 秒就崩溃不自动重启，避免死循环");
+        let three = "9000 a\n9500 b\n9900 c\n";
+        assert!(!restart_allowed(three, now, Duration::from_secs(600)), "一小时内最多 3 次");
+        let old = "1000 a\n2000 b\n9900 c\n";
+        assert!(restart_allowed(old, now, Duration::from_secs(600)), "一小时前的重启不计入");
+        assert!(restart_allowed("乱码\n\n", now, Duration::from_secs(600)), "记录损坏时仍可重启");
+    }
+
+    #[test]
+    fn unwritable_log_keeps_the_error_visible() {
+        let path = directory("blocked");
+        std::fs::write(&path, b"test").unwrap();
+        let text = message(&path, "启动失败", "OpenGL 初始化失败");
+        assert!(text.contains("OpenGL 初始化失败"));
+        assert!(text.contains("日志无法保存"));
+        std::fs::remove_file(path).unwrap();
+    }
+}
